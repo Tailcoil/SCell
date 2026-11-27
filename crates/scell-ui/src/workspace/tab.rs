@@ -14,7 +14,7 @@ use crate::files::SftpView;
 use crate::tabs::SettingsView;
 use crate::viewer::FileView;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TabId(pub(crate) u64);
 
 /// 窗格的启动方式，重启与分屏时据此再开一个同样的会话。
@@ -133,6 +133,8 @@ pub(crate) struct Tab {
     pub(crate) content: TabContent,
     /// 用户重命名后的标题，优先于程序设置的标题。
     pub(crate) custom_title: Option<SharedString>,
+    /// 标签树中的父标签，见 `workspace::tree`。
+    pub(crate) parent: Option<TabId>,
 }
 
 pub(crate) enum TabContent {
@@ -199,6 +201,7 @@ impl Tab {
             id,
             content,
             custom_title: None,
+            parent: None,
         }
     }
 

@@ -3,7 +3,9 @@ mod pane_tree;
 mod panes;
 mod sidebar;
 mod tab;
+mod tree;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -58,7 +60,7 @@ fn next_id() -> u64 {
 /// 新窗口的初始内容。
 pub(crate) enum Start {
     Shell(LocalShell),
-    Tab(MovedTab),
+    Tab(Box<MovedTab>),
     Restore(SavedWindow),
 }
 
@@ -73,6 +75,8 @@ pub(crate) struct MovedTab {
 pub(crate) struct Workspace {
     focus: FocusHandle,
     tabs: Vec<Tab>,
+    /// 折叠了子标签的标签。
+    collapsed_tabs: HashSet<TabId>,
     active: usize,
     sidebar_collapsed: bool,
     sidebar_view: SidebarView,
@@ -142,6 +146,7 @@ impl Workspace {
         let mut ws = Self {
             focus: cx.focus_handle(),
             tabs: Vec::new(),
+            collapsed_tabs: HashSet::new(),
             active: 0,
             sidebar_collapsed: false,
             sidebar_view: SidebarView::Sessions,
@@ -196,7 +201,7 @@ impl Workspace {
         .detach();
         match start {
             Start::Shell(shell) => ws.open_local_tab(shell, window, cx),
-            Start::Tab(moved) => ws.attach_tab(moved, window, cx),
+            Start::Tab(moved) => ws.attach_tab(*moved, window, cx),
             Start::Restore(saved) => ws.restore(saved, window, cx),
         }
         ws
@@ -539,14 +544,15 @@ impl Workspace {
         }
         let view = cx.new(|cx| FileView::new(file, window, cx));
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
-        self.tabs.push(Tab::new(
+        let tab = Tab::new(
             TabId(next_id()),
             TabContent::File(tab::FileTab {
                 view,
                 _observe: observe,
             }),
-        ));
-        self.activate(self.tabs.len() - 1, window, cx);
+        );
+        let index = self.insert_tab(tab, self.parent_for_new());
+        self.activate(index, window, cx);
     }
 
     /// 打开设置页；已打开时切换过去。
@@ -583,7 +589,8 @@ impl Workspace {
                 Launch::Local(_) => None,
             });
         if let Some(host) = host {
-            self.open_host_sftp(&host, start, window, cx);
+            let parent = self.find_session(session).map(|(tab, _)| self.tabs[tab].id);
+            self.open_host_sftp_under(&host, start, parent, window, cx);
         }
     }
 
@@ -592,6 +599,18 @@ impl Workspace {
         &mut self,
         host: &HostId,
         start: Option<scell_vfs::VfsPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_host_sftp_under(host, start, None, window, cx);
+    }
+
+    /// 打开主机的 SFTP 标签，挂在 `parent` 下；未给出时挂在该主机的第一个连接下。
+    fn open_host_sftp_under(
+        &mut self,
+        host: &HostId,
+        start: Option<scell_vfs::VfsPath>,
+        parent: Option<TabId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -610,9 +629,10 @@ impl Workspace {
             }
         };
         config::touch_recent_host(host, cx);
-        self.tabs.push(tab);
+        let parent = parent.or_else(|| self.host_connection(host));
+        let index = self.insert_tab(tab, parent);
         self.sidebar_view = SidebarView::Sessions;
-        self.activate(self.tabs.len() - 1, window, cx);
+        self.activate(index, window, cx);
     }
 
     /// `idle` 时文件会话先不连接，标签里显示重连按钮。
@@ -704,9 +724,11 @@ impl Workspace {
         {
             find.update(cx, |find, cx| find.close(cx));
         }
-        let Some(tab) = self.tabs.get(index) else {
+        if index >= self.tabs.len() {
             return;
-        };
+        }
+        self.reveal(index);
+        let tab = &self.tabs[index];
         self.active = index;
         match &tab.content {
             TabContent::Terminals(t) => {
@@ -755,7 +777,7 @@ impl Workspace {
         if index >= self.tabs.len() {
             return;
         }
-        let tab = self.tabs.remove(index);
+        let tab = self.detach_tab(index);
         if let TabContent::Sftp(sftp) = &tab.content {
             let id = sftp.view.read(cx).session().id();
             cx.global::<AppState>().sessions.close(id);
@@ -794,7 +816,7 @@ impl Workspace {
         {
             find.update(cx, |find, cx| find.close(cx));
         }
-        let mut tab = self.tabs.remove(index);
+        let mut tab = self.detach_tab(index);
         let mut prompts = Vec::new();
         match &mut tab.content {
             TabContent::Terminals(t) => {
@@ -959,8 +981,11 @@ impl Workspace {
             self.open_local_tab(config::local_shell(cx), window, cx);
             return;
         }
+        let active = self.tabs[saved.active.min(self.tabs.len() - 1)].id;
+        self.adopt_sftp_tabs(cx);
         self.active = usize::MAX;
-        self.activate(saved.active.min(self.tabs.len() - 1), window, cx);
+        let index = self.tab_index(active).unwrap_or(0);
+        self.activate(index, window, cx);
     }
 
     fn restore_layout(
@@ -1517,19 +1542,11 @@ impl Workspace {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// 拖放排序：把 `dragged` 移到 `target` 的位置，当前标签保持不变。
+    /// 拖放排序：同级之间移动，子标签随之移动，当前标签保持不变。
     fn move_tab(&mut self, dragged: TabId, target: TabId, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(from), Some(to)) = (self.tab_index(dragged), self.tab_index(target)) else {
-            return;
-        };
-        if from == to {
-            return;
+        if self.move_subtree(dragged, target) {
+            cx.notify();
         }
-        let active = self.tabs[self.active].id;
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        self.active = self.tab_index(active).unwrap_or(0);
-        cx.notify();
     }
 
     fn start_rename(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {

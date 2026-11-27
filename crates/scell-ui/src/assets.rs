@@ -36,6 +36,7 @@ gpui_kit::assets::icon_assets!(
         Bot,
         CaseSensitive,
         ChevronDown,
+        ChevronRight,
         ChevronUp,
         Cloud,
         Columns2,

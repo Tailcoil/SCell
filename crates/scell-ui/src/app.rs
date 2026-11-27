@@ -227,7 +227,7 @@ pub(crate) fn move_tab(
                 ws.update(cx, |ws, cx| ws.attach_tab(moved, window, cx))
             })
             .and_then(|r| r),
-        None => open_window(Start::Tab(moved), cx),
+        None => open_window(Start::Tab(Box::new(moved)), cx),
     };
     if let Err(err) = result {
         tracing::error!(%err, "无法移动标签");

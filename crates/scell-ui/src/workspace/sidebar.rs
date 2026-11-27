@@ -31,6 +31,9 @@ pub(super) enum SidebarView {
     Hosts,
 }
 
+/// 子标签每层的缩进。
+const TREE_INDENT: f32 = 14.;
+
 /// 拖动中的标签。
 #[derive(Clone)]
 pub(super) struct DraggedTab {
@@ -154,6 +157,34 @@ fn tab_row(
             )
         });
 
+    // 标签树：子标签缩进；有子标签的行可以折叠，折叠后显示收起了几个
+    let depth = if collapsed { 0 } else { ws.depth(index) };
+    let folded = ws.collapsed_tabs.contains(&id);
+    let fold = (!collapsed && ws.has_children(index)).then(|| {
+        let hidden = folded.then(|| ws.descendants(index));
+        h_flex()
+            .flex_none()
+            .gap_0p5()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .children(hidden.map(|n| n.to_string()))
+            .child(
+                Button::new(("fold-tab", id.0 as usize))
+                    .icon(if folded {
+                        gpui_kit::assets::IconName::ChevronRight
+                    } else {
+                        gpui_kit::assets::IconName::ChevronDown
+                    })
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.toggle_collapsed(id);
+                        cx.notify();
+                    })),
+            )
+    });
+
     let close = Button::new(("close-tab", id.0 as usize))
         .icon(IconName::Close)
         .ghost()
@@ -176,6 +207,9 @@ fn tab_row(
         .h(LIST_ROW_HEIGHT)
         .flex_none()
         .px_2()
+        .when(depth > 0, |this| {
+            this.pl(px(8. + TREE_INDENT * depth as f32))
+        })
         .gap_2()
         .rounded(theme.radius)
         .text_sm()
@@ -222,6 +256,7 @@ fn tab_row(
                         .whitespace_nowrap()
                         .child(title.clone()),
                 )
+                .children(fold)
                 .child(
                     div()
                         .flex_none()
@@ -544,11 +579,14 @@ pub(super) fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace
     let header = header(collapsed, window, cx);
     // 折叠后只剩面板开关与会话列表
     let switch = (!collapsed).then(|| view_switch(ws, cx));
+    let visible: Vec<usize> = (0..ws.tabs.len()).filter(|&i| !ws.is_hidden(i)).collect();
     let rows: Vec<AnyElement> = match ws.sidebar_view {
-        _ if collapsed => (0..ws.tabs.len())
+        _ if collapsed => visible
+            .into_iter()
             .map(|index| tab_row(ws, index, true, window, cx))
             .collect(),
-        SidebarView::Sessions => (0..ws.tabs.len())
+        SidebarView::Sessions => visible
+            .into_iter()
             .map(|index| tab_row(ws, index, false, window, cx))
             .collect(),
         SidebarView::Hosts => host_rows(ws, cx),
