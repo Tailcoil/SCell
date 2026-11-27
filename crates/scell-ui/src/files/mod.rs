@@ -5,14 +5,75 @@ mod panel;
 mod sftp_tab;
 mod transfers;
 
+use std::sync::Arc;
+
+use gpui_kit::{App, AppContext, Entity, EventEmitter, Global};
+use scell_config::HostId;
+use scell_session::Encoding;
+use scell_vfs::{Vfs, VfsPath};
+
 pub(crate) use panel::{FilesPanel, FilesPanelEvent};
 pub(crate) use sftp_tab::SftpView;
 pub(crate) use transfers::{button as transfers_button, list as transfer_list};
 
 /// 须在 [`crate::app::AppState`] 就绪后调用。
-pub(crate) fn init(cx: &mut gpui_kit::App) {
+pub(crate) fn init(cx: &mut App) {
+    let bus = cx.new(|_| FsBus);
+    cx.set_global(GlobalFsBus(bus));
     browser::bind_keys(cx);
     transfers::init(cx);
+}
+
+/// 文件所在的机器。同一主机上的不同 SFTP 通道（侧面板、SFTP 标签）看到的是同一个文件系统。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum FsKey {
+    Local,
+    Host(HostId),
+}
+
+/// 一台机器的文件系统：VFS、文件名编码，以及它在哪台机器上。
+#[derive(Clone)]
+pub(crate) struct Fs {
+    pub(crate) vfs: Arc<dyn Vfs>,
+    pub(crate) encoding: Encoding,
+    pub(crate) key: FsKey,
+}
+
+impl Fs {
+    pub(crate) fn local(cx: &App) -> Self {
+        Self {
+            vfs: cx.global::<crate::app::AppState>().sessions.local_vfs(),
+            encoding: Encoding::UTF_8,
+            key: FsKey::Local,
+        }
+    }
+
+    pub(crate) fn display_path(&self, path: &VfsPath) -> String {
+        self.encoding.decode(path.as_bytes()).into_owned()
+    }
+}
+
+/// 某台机器上 `dir` 的内容变了（传输完成、新建、重命名、删除、编辑器保存），正在显示它的浏览器据此刷新。
+pub(crate) struct DirChanged {
+    pub(crate) key: FsKey,
+    pub(crate) dir: VfsPath,
+}
+
+pub(crate) struct FsBus;
+
+impl EventEmitter<DirChanged> for FsBus {}
+
+struct GlobalFsBus(Entity<FsBus>);
+
+impl Global for GlobalFsBus {}
+
+pub(crate) fn fs_bus(cx: &App) -> Entity<FsBus> {
+    cx.global::<GlobalFsBus>().0.clone()
+}
+
+/// 广播目录变更。订阅者在当前更新结束后才收到，可以在任何实体的更新中调用。
+pub(crate) fn dir_changed(key: FsKey, dir: VfsPath, cx: &mut App) {
+    fs_bus(cx).update(cx, |_, cx| cx.emit(DirChanged { key, dir }));
 }
 
 /// 以 1024 为进制的大小，保留三位有效数字左右。
