@@ -18,6 +18,9 @@ scell-vfs.workspace = true
 tracing.workspace = true
 jiff.workspace = true
 flume.workspace = true
+notify.workspace = true
+resvg.workspace = true
+tempfile.workspace = true
 rust-i18n.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
@@ -34,6 +37,7 @@ velopack.workspace = true
 
 # 窗口模糊由 SCell 直接发 Wayland 请求，版本与 GPUI 所用的一致
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd.workspace = true
 raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"

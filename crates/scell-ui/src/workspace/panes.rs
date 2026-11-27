@@ -39,6 +39,7 @@ pub(super) fn render_active_tab(ws: &Workspace, cx: &mut Context<Workspace>) -> 
             None => render_node(tab, &tab.tree, cx),
         },
         TabContent::Settings(view) => card(cx).child(view.clone()).into_any_element(),
+        TabContent::File(file) => card(cx).child(file.view.clone()).into_any_element(),
         TabContent::Sftp(sftp) => {
             let session = sftp.view.read(cx).session().id();
             div()

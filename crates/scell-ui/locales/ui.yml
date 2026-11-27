@@ -18,6 +18,9 @@ workspace:
   close_window_detail:
     en: "%{count} active connections will be disconnected."
     zh-CN: "%{count} 条活跃连接将被断开。"
+  close_window_unsaved:
+    en: "Unsaved changes in %{count} files will be lost."
+    zh-CN: "%{count} 个文件的修改尚未保存，将会丢失。"
   toggle_sidebar:
     en: Toggle Sidebar
     zh-CN: 切换侧栏
@@ -555,6 +558,12 @@ files:
   open:
     en: Open
     zh-CN: 打开
+  open_system:
+    en: Open in Default App
+    zh-CN: 用默认应用打开
+  open_with:
+    en: Open With…
+    zh-CN: 打开方式…
   rename:
     en: Rename
     zh-CN: 重命名
@@ -600,6 +609,58 @@ files:
   retry:
     en: Retry
     zh-CN: 重试
+viewer:
+  preview:
+    en: Preview
+    zh-CN: 预览
+  save:
+    en: Save
+    zh-CN: 保存
+  binary:
+    en: Not a text file
+    zh-CN: 不是文本文件
+  bad_image:
+    en: Could not read the image
+    zh-CN: 无法读取图片
+  too_large:
+    en: "Larger than %{size}"
+    zh-CN: "超过 %{size}"
+  unencodable:
+    en: "Contains characters that %{encoding} cannot represent"
+    zh-CN: "含有 %{encoding} 无法表示的字符"
+  save_failed:
+    en: "Save failed: %{err}"
+    zh-CN: "保存失败：%{err}"
+  changed_remotely:
+    en: Modified elsewhere
+    zh-CN: 文件已在别处被修改
+  changed_remotely_detail:
+    en: The file changed on the server after it was opened. Overwriting discards those changes.
+    zh-CN: 打开之后服务器上的文件又被修改过，覆盖会丢掉这些修改。
+  external_conflict:
+    en: "%{name} changed on the server since the last upload. Overwriting discards those changes."
+    zh-CN: "上次传回后服务器上的 %{name} 又被修改过，覆盖会丢掉这些修改。"
+  overwrite:
+    en: Overwrite
+    zh-CN: 覆盖
+  discard_title:
+    en: "Discard changes to %{name}?"
+    zh-CN: "放弃对 %{name} 的修改？"
+  discard:
+    en: Discard
+    zh-CN: 放弃
+  downloading:
+    en: "Downloading %{name}…"
+    zh-CN: "正在下载 %{name}…"
+  download_failed:
+    en: "Could not download %{name}: %{err}"
+    zh-CN: "无法下载 %{name}：%{err}"
+  uploaded:
+    en: "Uploaded %{name}"
+    zh-CN: "已传回 %{name}"
+  upload_failed:
+    en: "Could not upload %{name}: %{err}"
+    zh-CN: "无法传回 %{name}：%{err}"
 transfers:
   panel:
     en: Transfers Panel

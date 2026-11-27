@@ -24,7 +24,7 @@ scell-ui = { path = "crates/scell-ui" }
 scell-vfs = { path = "crates/scell-vfs" }
 
 # UI：gpui-kit 内部精确锁定 gpui-pre，升级需单独验证
-gpui-kit = "=0.11.0"
+gpui-kit = { version = "=0.11.0", features = ["syntect"] }
 
 # 终端与会话
 alacritty_terminal = "0.26"
@@ -71,6 +71,10 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
+# Linux 上经 xdg 门户让用户选择打开文件的应用；与 GPUI 所用的版本、特性一致
+ashpd = { version = "0.13", default-features = false, features = ["open_uri", "async-io"] }
+# 查看器自己栅格化 SVG 图片；与 GPUI 所用的版本一致
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts"] }
 # 内置字体以 zstd 压缩随程序分发
 zstd = { version = "0.14", default-features = false }
 

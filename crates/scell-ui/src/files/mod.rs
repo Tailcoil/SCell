@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AppContext, Entity, EventEmitter, Global};
 use scell_config::HostId;
-use scell_session::Encoding;
-use scell_vfs::{Vfs, VfsPath};
+use scell_session::{Encoding, SessionHandle};
+use scell_vfs::{Vfs, VfsError, VfsPath};
 
 pub(crate) use panel::{FilesPanel, FilesPanelEvent};
 pub(crate) use sftp_tab::SftpView;
@@ -31,12 +31,14 @@ pub(crate) enum FsKey {
     Host(HostId),
 }
 
-/// 一台机器的文件系统：VFS、文件名编码，以及它在哪台机器上。
+/// 一台机器的文件系统：VFS、文件名编码，以及 SFTP 通道断开后用来重新打开它的会话。
 #[derive(Clone)]
 pub(crate) struct Fs {
     pub(crate) vfs: Arc<dyn Vfs>,
     pub(crate) encoding: Encoding,
     pub(crate) key: FsKey,
+    /// 本机为 `None`。
+    pub(crate) session: Option<SessionHandle>,
 }
 
 impl Fs {
@@ -45,11 +47,39 @@ impl Fs {
             vfs: cx.global::<crate::app::AppState>().sessions.local_vfs(),
             encoding: Encoding::UTF_8,
             key: FsKey::Local,
+            session: None,
         }
     }
 
     pub(crate) fn display_path(&self, path: &VfsPath) -> String {
         self.encoding.decode(path.as_bytes()).into_owned()
+    }
+
+    /// 在 IO 运行时上执行 `op`；SFTP 通道已断开时经会话重新打开一次再试，并换用新的 VFS。
+    /// 会话本身也断了（窗格已关闭、正在重连）时返回原来的错误。
+    pub(crate) async fn run<T, F, Fut>(
+        &mut self,
+        sessions: &scell_session::SessionService,
+        op: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: Fn(Arc<dyn Vfs>) -> Fut,
+        Fut: Future<Output = scell_vfs::Result<T>> + Send + 'static,
+    {
+        let closed = || rust_i18n::t!("files.closed").into_owned();
+        match sessions.run(op(self.vfs.clone())).await {
+            Some(Ok(value)) => return Ok(value),
+            Some(Err(VfsError::ConnectionLost)) if self.session.is_some() => {}
+            Some(Err(e)) => return Err(e.to_string()),
+            None => return Err(closed()),
+        }
+        let session = self.session.as_ref().expect("已检查");
+        self.vfs = session.open_vfs().await?;
+        match sessions.run(op(self.vfs.clone())).await {
+            Some(result) => result.map_err(|e| e.to_string()),
+            None => Err(closed()),
+        }
     }
 }
 

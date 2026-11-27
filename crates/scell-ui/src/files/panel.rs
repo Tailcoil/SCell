@@ -125,15 +125,16 @@ impl FilesPanel {
             }
         };
         let PanelTarget {
+            session,
             encoding,
             host,
             cwd,
-            ..
         } = slot.target.clone();
         let remote = host.is_some();
         let fs = Fs {
             vfs,
             encoding,
+            session: remote.then_some(session),
             key: host.map_or(FsKey::Local, FsKey::Host),
         };
         let browser = cx.new(|cx| {

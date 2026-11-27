@@ -12,6 +12,7 @@ use scell_term_view::{TerminalIo, TerminalView};
 use super::pane_tree::{PaneId, PaneTree};
 use crate::files::SftpView;
 use crate::tabs::SettingsView;
+use crate::viewer::FileView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TabId(pub(crate) u64);
@@ -139,6 +140,15 @@ pub(crate) enum TabContent {
     /// 设置页，全窗口唯一。
     Settings(Entity<SettingsView>),
     Sftp(SftpTab),
+    /// 内建查看器打开的文件。
+    File(FileTab),
+}
+
+/// 文件查看标签。
+pub(crate) struct FileTab {
+    pub(crate) view: Entity<FileView>,
+    /// 内容变化（编辑、保存）时重绘标签栏上的标题。
+    pub(crate) _observe: Subscription,
 }
 
 /// SFTP 双栏标签。连接提示显示在标签内。
@@ -153,14 +163,14 @@ impl Tab {
     pub(crate) fn terminals(&self) -> Option<&Terminals> {
         match &self.content {
             TabContent::Terminals(t) => Some(t),
-            TabContent::Settings(_) | TabContent::Sftp(..) => None,
+            TabContent::Settings(_) | TabContent::Sftp(..) | TabContent::File(..) => None,
         }
     }
 
     pub(crate) fn terminals_mut(&mut self) -> Option<&mut Terminals> {
         match &mut self.content {
             TabContent::Terminals(t) => Some(t),
-            TabContent::Settings(_) | TabContent::Sftp(..) => None,
+            TabContent::Settings(_) | TabContent::Sftp(..) | TabContent::File(..) => None,
         }
     }
 
@@ -180,6 +190,7 @@ impl Tab {
             },
             TabContent::Settings(_) => Icon::new(IconName::Settings),
             TabContent::Sftp(..) => Icon::new(gpui_kit::assets::IconName::Folders),
+            TabContent::File(file) => file.view.read(cx).icon(),
         }
     }
 
@@ -215,6 +226,7 @@ impl Tab {
             },
             TabContent::Settings(_) => t!("settings.title").into(),
             TabContent::Sftp(sftp) => sftp.title.clone(),
+            TabContent::File(file) => file.view.read(cx).title(),
         }
     }
 }

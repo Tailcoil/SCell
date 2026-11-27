@@ -25,6 +25,16 @@ pub(crate) struct AppState {
 
 impl Global for AppState {}
 
+/// `window` 里的工作区。
+pub(crate) fn workspace_of(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+    let handle = window.window_handle();
+    cx.global::<AppState>()
+        .workspaces
+        .iter()
+        .find(|(w, _)| *w == handle)
+        .and_then(|(_, ws)| ws.upgrade())
+}
+
 impl AppState {
     pub(crate) fn register_view(&mut self, id: SessionId, view: WeakEntity<TerminalView>) {
         self.views.insert(id, view);
@@ -72,6 +82,7 @@ pub fn init(
     })
     .detach();
     crate::files::init(cx);
+    crate::viewer::init(cx);
     let keys = ConfigState::settings(cx).keys.clone();
     let errors = actions::apply_user_keys(&keys, cx);
     config::report_errors(errors, cx);

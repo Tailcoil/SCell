@@ -128,6 +128,7 @@ impl SftpView {
                     vfs,
                     encoding: self.encoding,
                     key: FsKey::Host(self.host.clone()),
+                    session: Some(self.session.clone()),
                 };
                 let start = self.start.clone();
                 let browser = cx.new(|cx| {
