@@ -180,7 +180,11 @@ pub(crate) fn apply(cx: &mut App) {
         .appearance
         .ui_font_size
         .or(crate::fonts::system(cx).size);
+    let syntax = syntax_theme(&palette, theme.is_dark(), theme.muted_foreground);
     Theme::update(cx, |theme| {
+        if let Some(syntax) = syntax {
+            theme.highlight_theme = syntax;
+        }
         theme.font_family = ui_font.into();
         if let Some(size) = ui_size {
             theme.font_size = px(size);
@@ -337,6 +341,94 @@ fn background_appearance(material: WindowMaterial, cx: &App) -> WindowBackground
     }
 }
 
+/// 编辑器与 Markdown 代码块的高亮配色，取自终端调色板，与终端里看到的颜色一致。
+/// 背景与行号栏透明，跟随所在卡片的材质。从组件库的默认方案改起，状态色等其余字段保持不变。
+fn syntax_theme(
+    palette: &Palette,
+    dark: bool,
+    muted: Hsla,
+) -> Option<std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme>> {
+    use gpui_kit::component::highlighter::HighlightTheme;
+    use serde_json::{Value, json};
+
+    let base = if dark {
+        HighlightTheme::default_dark()
+    } else {
+        HighlightTheme::default_light()
+    };
+    let mut value = serde_json::to_value(&*base).ok()?;
+    let hex = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+    let ansi = |i: usize| hex(palette.ansi[i]);
+    let muted = hex(ui_rgb(muted));
+    let foreground = hex(palette.foreground);
+    let color = |c: &str| json!({ "color": c });
+    let (red, green, yellow, blue, magenta, cyan) =
+        (ansi(1), ansi(2), ansi(3), ansi(4), ansi(5), ansi(6));
+    let syntax = json!({
+        "attribute": color(&yellow),
+        "boolean": color(&yellow),
+        "comment": { "color": muted, "font_style": "italic" },
+        "comment_doc": { "color": muted, "font_style": "italic" },
+        "constant": color(&yellow),
+        "constructor": color(&cyan),
+        "emphasis": { "font_style": "italic" },
+        "emphasis.strong": { "font_weight": 700 },
+        "enum": color(&cyan),
+        "function": color(&blue),
+        "keyword": color(&magenta),
+        "label": color(&magenta),
+        "link_text": color(&blue),
+        "link_uri": color(&cyan),
+        "number": color(&yellow),
+        "preproc": color(&magenta),
+        "property": color(&red),
+        "string": color(&green),
+        "string.escape": color(&cyan),
+        "string.regex": color(&cyan),
+        "string.special": color(&cyan),
+        "string.special.symbol": color(&cyan),
+        "tag": color(&red),
+        "text.literal": color(&green),
+        "title": { "color": blue, "font_weight": 700 },
+        "type": color(&cyan),
+        "variable.special": color(&red),
+        "variant": color(&cyan),
+    });
+    // 组件库按是否启用 tree-sitter 用两套结构，键名一套带点一套带下划线，只设存在的那个
+    fn set(map: &mut serde_json::Map<String, Value>, key: &str, value: Value) {
+        let underscored = key.replace('.', "_");
+        if let Some(found) = [key, underscored.as_str()]
+            .into_iter()
+            .find(|k| map.contains_key(*k))
+        {
+            map.insert(found.to_owned(), value);
+        }
+    }
+    let style = value.get_mut("style")?.as_object_mut()?;
+    let transparent = Value::from("#00000000");
+    set(style, "editor.background", transparent.clone());
+    set(style, "editor.gutter.background", transparent);
+    set(style, "editor.foreground", foreground.clone().into());
+    set(style, "editor.line_number", muted.into());
+    set(style, "editor.active_line_number", foreground.into());
+    // 当前行只做极淡的提示
+    let active = if dark { "#ffffff0a" } else { "#0000000a" };
+    set(style, "editor.active_line", active.into());
+    let current = style.get_mut("syntax")?.as_object_mut()?;
+    if let Value::Object(ours) = syntax {
+        for (key, value) in ours {
+            set(current, &key, value);
+        }
+    }
+    match serde_json::from_value::<HighlightTheme>(value) {
+        Ok(theme) => Some(std::sync::Arc::new(theme)),
+        Err(e) => {
+            tracing::warn!(%e, "无法生成代码高亮配色，沿用组件库默认");
+            None
+        }
+    }
+}
+
 fn rgb(c: HexColor) -> Rgb {
     let [r, g, b] = c.0;
     Rgb::new(r, g, b)
@@ -356,4 +448,19 @@ fn hsla(c: Rgb) -> Hsla {
         a: 1.,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syntax_theme_builds() {
+        let muted = gpui_kit::hsla(0., 0., 0.5, 1.);
+        for (palette, dark) in [(Palette::dark(), true), (Palette::light(), false)] {
+            let theme = syntax_theme(&palette, dark, muted).expect("能反序列化");
+            assert!(theme.style.syntax.keyword.is_some());
+            assert_eq!(theme.style.editor_background.map(|c| c.a), Some(0.));
+        }
+    }
 }

@@ -3,7 +3,9 @@ mod pane_tree;
 mod panes;
 mod sidebar;
 mod tab;
+mod tree;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,7 @@ use crate::overlays::{FindBar, FindEvent, Palette, PaletteEvent, PaletteMode};
 use crate::panels::{ContextPanel, PanelTarget, Source};
 use crate::tabs::SettingsView;
 use crate::ui::{metrics, motion};
+use crate::viewer::{FileRef, FileView};
 use pane_tree::{Axis, Direction, PaneId};
 use sidebar::SidebarView;
 pub(crate) use tab::TabId;
@@ -57,7 +60,7 @@ fn next_id() -> u64 {
 /// 新窗口的初始内容。
 pub(crate) enum Start {
     Shell(LocalShell),
-    Tab(MovedTab),
+    Tab(Box<MovedTab>),
     Restore(SavedWindow),
 }
 
@@ -72,6 +75,8 @@ pub(crate) struct MovedTab {
 pub(crate) struct Workspace {
     focus: FocusHandle,
     tabs: Vec<Tab>,
+    /// 折叠了子标签的标签。
+    collapsed_tabs: HashSet<TabId>,
     active: usize,
     sidebar_collapsed: bool,
     sidebar_view: SidebarView,
@@ -141,6 +146,7 @@ impl Workspace {
         let mut ws = Self {
             focus: cx.focus_handle(),
             tabs: Vec::new(),
+            collapsed_tabs: HashSet::new(),
             active: 0,
             sidebar_collapsed: false,
             sidebar_view: SidebarView::Sessions,
@@ -195,7 +201,7 @@ impl Workspace {
         .detach();
         match start {
             Start::Shell(shell) => ws.open_local_tab(shell, window, cx),
-            Start::Tab(moved) => ws.attach_tab(moved, window, cx),
+            Start::Tab(moved) => ws.attach_tab(*moved, window, cx),
             Start::Restore(saved) => ws.restore(saved, window, cx),
         }
         ws
@@ -215,24 +221,38 @@ impl Workspace {
                     })
                     .count(),
                 TabContent::Sftp(_) => 1,
-                TabContent::Settings(_) => 0,
+                TabContent::Settings(_) | TabContent::File(_) => 0,
             })
             .sum()
+    }
+
+    /// 有未保存修改的文件标签数。
+    fn unsaved_files(&self, cx: &gpui_kit::App) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| matches!(&t.content, TabContent::File(f) if f.view.read(cx).dirty()))
+            .count()
     }
 
     /// 能否直接关闭窗口。有两条以上活跃连接时弹出确认并返回 `false`，确认后由对话框关窗。
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let count = self.active_connections();
-        if count < 2 {
+        let unsaved = self.unsaved_files(cx);
+        if count < 2 && unsaved == 0 {
             return true;
         }
+        let detail = if unsaved > 0 {
+            t!("workspace.close_window_unsaved", count = unsaved)
+        } else {
+            t!("workspace.close_window_detail", count = count)
+        };
         if !window.has_active_dialog(cx) {
             window.open_alert_dialog(cx, move |alert, _, cx| {
                 alert
                     // 主题背景在毛玻璃材质下是半透明的，对话框要用不透明的表面色
                     .bg(Appearance::surface(cx))
                     .title(t!("workspace.close_window_title").to_string())
-                    .description(t!("workspace.close_window_detail", count = count).to_string())
+                    .description(detail.to_string())
                     .ok_text(t!("workspace.close_window").to_string())
                     .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
                     .cancel_text(t!("transfers.cancel").to_string())
@@ -412,7 +432,7 @@ impl Workspace {
                         live: view.is_connected(),
                     });
                 }
-                TabContent::Settings(_) => {}
+                TabContent::Settings(_) | TabContent::File(_) => {}
             }
         }
         sources
@@ -455,7 +475,7 @@ impl Workspace {
                     cwd: None,
                 })
             }
-            TabContent::Settings(_) => None,
+            TabContent::Settings(_) | TabContent::File(_) => None,
         }
     }
 
@@ -514,6 +534,27 @@ impl Workspace {
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
+    /// 在查看器标签中打开文件；已打开时切换过去。
+    pub(crate) fn open_file(&mut self, file: FileRef, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(
+            |t| matches!(&t.content, TabContent::File(f) if f.view.read(cx).file().same(&file)),
+        ) {
+            self.activate(index, window, cx);
+            return;
+        }
+        let view = cx.new(|cx| FileView::new(file, window, cx));
+        let observe = cx.observe(&view, |_, _, cx| cx.notify());
+        let tab = Tab::new(
+            TabId(next_id()),
+            TabContent::File(tab::FileTab {
+                view,
+                _observe: observe,
+            }),
+        );
+        let index = self.insert_tab(tab, self.parent_for_new());
+        self.activate(index, window, cx);
+    }
+
     /// 打开设置页；已打开时切换过去。
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.iter().position(Tab::is_settings) {
@@ -548,7 +589,8 @@ impl Workspace {
                 Launch::Local(_) => None,
             });
         if let Some(host) = host {
-            self.open_host_sftp(&host, start, window, cx);
+            let parent = self.find_session(session).map(|(tab, _)| self.tabs[tab].id);
+            self.open_host_sftp_under(&host, start, parent, window, cx);
         }
     }
 
@@ -557,6 +599,18 @@ impl Workspace {
         &mut self,
         host: &HostId,
         start: Option<scell_vfs::VfsPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_host_sftp_under(host, start, None, window, cx);
+    }
+
+    /// 打开主机的 SFTP 标签，挂在 `parent` 下；未给出时挂在该主机的第一个连接下。
+    fn open_host_sftp_under(
+        &mut self,
+        host: &HostId,
+        start: Option<scell_vfs::VfsPath>,
+        parent: Option<TabId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -575,9 +629,10 @@ impl Workspace {
             }
         };
         config::touch_recent_host(host, cx);
-        self.tabs.push(tab);
+        let parent = parent.or_else(|| self.host_connection(host));
+        let index = self.insert_tab(tab, parent);
         self.sidebar_view = SidebarView::Sessions;
-        self.activate(self.tabs.len() - 1, window, cx);
+        self.activate(index, window, cx);
     }
 
     /// `idle` 时文件会话先不连接，标签里显示重连按钮。
@@ -669,9 +724,11 @@ impl Workspace {
         {
             find.update(cx, |find, cx| find.close(cx));
         }
-        let Some(tab) = self.tabs.get(index) else {
+        if index >= self.tabs.len() {
             return;
-        };
+        }
+        self.reveal(index);
+        let tab = &self.tabs[index];
         self.active = index;
         match &tab.content {
             TabContent::Terminals(t) => {
@@ -688,6 +745,11 @@ impl Workspace {
                 if !self.focus_prompt_input(session, window, cx) {
                     window.focus(&view.focus_handle(cx), cx);
                 }
+                cx.notify();
+            }
+            TabContent::File(file) => {
+                let view = file.view.clone();
+                view.update(cx, |view, cx| view.focus_body(window, cx));
                 cx.notify();
             }
         }
@@ -715,7 +777,7 @@ impl Workspace {
         if index >= self.tabs.len() {
             return;
         }
-        let tab = self.tabs.remove(index);
+        let tab = self.detach_tab(index);
         if let TabContent::Sftp(sftp) = &tab.content {
             let id = sftp.view.read(cx).session().id();
             cx.global::<AppState>().sessions.close(id);
@@ -754,7 +816,7 @@ impl Workspace {
         {
             find.update(cx, |find, cx| find.close(cx));
         }
-        let mut tab = self.tabs.remove(index);
+        let mut tab = self.detach_tab(index);
         let mut prompts = Vec::new();
         match &mut tab.content {
             TabContent::Terminals(t) => {
@@ -774,7 +836,7 @@ impl Workspace {
                 }
                 self.context.update(cx, |c, cx| c.release(id, cx));
             }
-            TabContent::Settings(_) => {}
+            TabContent::Settings(_) | TabContent::File(_) => {}
         }
         if self.tabs.is_empty() {
             window.remove_window();
@@ -837,29 +899,40 @@ impl Workspace {
 
     /// 当前布局，退出时保存，下次启动时由 [`Self::restore`] 恢复。
     pub(crate) fn snapshot(&self, cx: &gpui_kit::App) -> SavedWindow {
-        let tabs = self
+        // 文件标签不恢复：远端文件可能已变，且未保存的内容无处安放
+        let saved: Vec<(usize, SavedTab)> = self
             .tabs
             .iter()
-            .map(|tab| match &tab.content {
-                TabContent::Terminals(t) => SavedTab::Terminals {
-                    title: tab.custom_title.as_ref().map(ToString::to_string),
-                    layout: save_layout(&t.tree, t),
-                    focused: t
-                        .tree
-                        .leaves()
-                        .iter()
-                        .position(|p| *p == t.focused)
-                        .unwrap_or(0),
-                },
-                TabContent::Sftp(sftp) => SavedTab::Sftp {
-                    host: sftp.view.read(cx).host().clone(),
-                },
-                TabContent::Settings(_) => SavedTab::Settings,
+            .enumerate()
+            .filter_map(|(i, tab)| {
+                Some((
+                    i,
+                    match &tab.content {
+                        TabContent::Terminals(t) => SavedTab::Terminals {
+                            title: tab.custom_title.as_ref().map(ToString::to_string),
+                            layout: save_layout(&t.tree, t),
+                            focused: t
+                                .tree
+                                .leaves()
+                                .iter()
+                                .position(|p| *p == t.focused)
+                                .unwrap_or(0),
+                        },
+                        TabContent::Sftp(sftp) => SavedTab::Sftp {
+                            host: sftp.view.read(cx).host().clone(),
+                        },
+                        TabContent::Settings(_) => SavedTab::Settings,
+                        TabContent::File(_) => return None,
+                    },
+                ))
             })
             .collect();
+        let active = saved.iter().filter(|(i, _)| *i < self.active).count();
+        let active = active.min(saved.len().saturating_sub(1));
+        let tabs = saved.into_iter().map(|(_, tab)| tab).collect();
         SavedWindow {
             tabs,
-            active: self.active,
+            active,
             size: self.size.map(|s| (s.width.into(), s.height.into())),
             sidebar_collapsed: self.sidebar_collapsed,
             context_open: self.context_open,
@@ -908,8 +981,11 @@ impl Workspace {
             self.open_local_tab(config::local_shell(cx), window, cx);
             return;
         }
+        let active = self.tabs[saved.active.min(self.tabs.len() - 1)].id;
+        self.adopt_sftp_tabs(cx);
         self.active = usize::MAX;
-        self.activate(saved.active.min(self.tabs.len() - 1), window, cx);
+        let index = self.tab_index(active).unwrap_or(0);
+        self.activate(index, window, cx);
     }
 
     fn restore_layout(
@@ -1327,7 +1403,7 @@ impl Workspace {
                 .prompt
                 .is_some()
                 .then(|| sftp.view.read(cx).session().id()),
-            TabContent::Settings(_) => None,
+            TabContent::Settings(_) | TabContent::File(_) => None,
         }
     }
 
@@ -1427,26 +1503,50 @@ impl Workspace {
     }
 
     fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tab_at(self.active, window, cx);
+        self.request_close_tab(self.active, window, cx);
+    }
+
+    /// 用户关闭标签：有未保存修改的文件先确认。
+    fn request_close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let name = match &tab.content {
+            TabContent::File(file) if file.view.read(cx).dirty() => {
+                file.view.read(cx).file().name.clone()
+            }
+            _ => return self.close_tab_at(index, window, cx),
+        };
+        let (id, ws) = (tab.id, cx.entity().downgrade());
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let ws = ws.clone();
+            alert
+                .bg(Appearance::surface(cx))
+                .title(t!("viewer.discard_title", name = name).to_string())
+                .ok_text(t!("viewer.discard").to_string())
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .cancel_text(t!("transfers.cancel").to_string())
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let _ = ws.update(cx, |ws, cx| {
+                        if let Some(index) = ws.tab_index(id) {
+                            ws.close_tab_at(index, window, cx);
+                        }
+                    });
+                    true
+                })
+        });
     }
 
     fn tab_index(&self, id: TabId) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// 拖放排序：把 `dragged` 移到 `target` 的位置，当前标签保持不变。
+    /// 拖放排序：同级之间移动，子标签随之移动，当前标签保持不变。
     fn move_tab(&mut self, dragged: TabId, target: TabId, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(from), Some(to)) = (self.tab_index(dragged), self.tab_index(target)) else {
-            return;
-        };
-        if from == to {
-            return;
+        if self.move_subtree(dragged, target) {
+            cx.notify();
         }
-        let active = self.tabs[self.active].id;
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        self.active = self.tab_index(active).unwrap_or(0);
-        cx.notify();
     }
 
     fn start_rename(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1492,8 +1592,8 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
-            self.close_tab_at(index, window, cx);
+        if let Some(index) = self.tab_index(id) {
+            self.request_close_tab(index, window, cx);
         }
     }
 
@@ -1501,7 +1601,7 @@ impl Workspace {
         self.sync_focused_pane(window, cx);
         match self.active_terminals().map(|t| t.focused) {
             Some(pane) => self.close_pane(self.active, pane, window, cx),
-            None => self.close_tab_at(self.active, window, cx),
+            None => self.request_close_tab(self.active, window, cx),
         }
     }
 

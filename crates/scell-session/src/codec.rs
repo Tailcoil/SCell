@@ -25,6 +25,12 @@ impl Encoding {
         self.0.decode_without_bom_handling(bytes).0
     }
 
+    /// 一次性解码，遇到无法解码的字节时返回 `None`，用来判断内容是否是这种编码的文本。
+    pub fn decode_strict(self, bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+        let (text, errors) = self.0.decode_without_bom_handling(bytes);
+        (!errors).then_some(text)
+    }
+
     /// 一次性编码（如文件名）；含该编码表示不了的字符时返回 `None`。
     pub fn encode(self, text: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
         let (bytes, _, unmappable) = self.0.encode(text);

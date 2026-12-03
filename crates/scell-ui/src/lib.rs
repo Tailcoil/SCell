@@ -19,6 +19,7 @@ mod shells;
 mod tabs;
 mod ui;
 mod updates;
+mod viewer;
 mod workspace;
 
 pub use app::{init, open_main_window};

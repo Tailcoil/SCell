@@ -15,8 +15,7 @@ use scell_session::{Encoding, SessionHandle};
 use scell_vfs::VfsPath;
 
 use super::browser::{BrowserEvent, Dropped, FileBrowser};
-use super::transfers;
-use crate::app::AppState;
+use super::{Fs, FsKey, transfers};
 use crate::ui::metrics::PANE_GAP;
 
 enum Remote {
@@ -50,9 +49,9 @@ impl SftpView {
         start: Option<VfsPath>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let local_vfs = cx.global::<AppState>().sessions.local_vfs();
+        let local_fs = Fs::local(cx);
         let local = cx.new(|cx| {
-            FileBrowser::new(local_vfs, Encoding::UTF_8, None, cx).send_action(
+            FileBrowser::new(local_fs, None, cx).send_action(
                 t!("files.upload").into(),
                 Icon::new(gpui_kit::assets::IconName::Upload),
             )
@@ -125,10 +124,15 @@ impl SftpView {
     ) {
         match result {
             Ok(vfs) => {
-                let encoding = self.encoding;
+                let fs = Fs {
+                    vfs,
+                    encoding: self.encoding,
+                    key: FsKey::Host(self.host.clone()),
+                    session: Some(self.session.clone()),
+                };
                 let start = self.start.clone();
                 let browser = cx.new(|cx| {
-                    FileBrowser::new(vfs, encoding, start, cx).send_action(
+                    FileBrowser::new(fs, start, cx).send_action(
                         t!("files.download").into(),
                         Icon::new(gpui_kit::assets::IconName::Download),
                     )
@@ -155,31 +159,25 @@ impl SftpView {
         event: &BrowserEvent,
         cx: &mut App,
     ) {
-        let (vfs, encoding) = {
-            let b = from.read(cx);
-            (b.vfs().clone(), b.encoding())
-        };
+        let fs = from.read(cx).fs().clone();
         match event {
             BrowserEvent::Send(entries) => {
                 let Some(to) = to else {
                     return;
                 };
-                let (to_vfs, to_encoding, dir) = {
+                let (to_fs, dir) = {
                     let b = to.read(cx);
-                    (b.vfs().clone(), b.encoding(), b.cwd().cloned())
+                    (b.fs().clone(), b.cwd().cloned())
                 };
                 if let Some(dir) = dir {
-                    transfers::send(entries, (&vfs, encoding), (&to_vfs, to_encoding, &dir), cx);
+                    transfers::send(entries, &fs, &to_fs, &dir, cx);
                 }
             }
             BrowserEvent::Drop { target, source } => match source {
-                Dropped::Paths(paths) => transfers::upload(paths, (&vfs, encoding, target), cx),
-                Dropped::Files(files) => transfers::send(
-                    &files.entries,
-                    (&files.vfs, files.encoding),
-                    (&vfs, encoding, target),
-                    cx,
-                ),
+                Dropped::Paths(paths) => transfers::upload(paths, &fs, target, cx),
+                Dropped::Files(files) => {
+                    transfers::send(&files.entries, &files.fs, &fs, target, cx)
+                }
             },
             BrowserEvent::Expand | BrowserEvent::SendTo(_) => {}
         }

@@ -25,6 +25,16 @@ pub(crate) struct AppState {
 
 impl Global for AppState {}
 
+/// `window` 里的工作区。
+pub(crate) fn workspace_of(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+    let handle = window.window_handle();
+    cx.global::<AppState>()
+        .workspaces
+        .iter()
+        .find(|(w, _)| *w == handle)
+        .and_then(|(_, ws)| ws.upgrade())
+}
+
 impl AppState {
     pub(crate) fn register_view(&mut self, id: SessionId, view: WeakEntity<TerminalView>) {
         self.views.insert(id, view);
@@ -72,6 +82,7 @@ pub fn init(
     })
     .detach();
     crate::files::init(cx);
+    crate::viewer::init(cx);
     let keys = ConfigState::settings(cx).keys.clone();
     let errors = actions::apply_user_keys(&keys, cx);
     config::report_errors(errors, cx);
@@ -216,7 +227,7 @@ pub(crate) fn move_tab(
                 ws.update(cx, |ws, cx| ws.attach_tab(moved, window, cx))
             })
             .and_then(|r| r),
-        None => open_window(Start::Tab(moved), cx),
+        None => open_window(Start::Tab(Box::new(moved)), cx),
     };
     if let Err(err) = result {
         tracing::error!(%err, "无法移动标签");

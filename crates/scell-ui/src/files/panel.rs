@@ -16,7 +16,7 @@ use scell_session::{SessionEvent, SessionId};
 use scell_vfs::VfsPath;
 
 use super::browser::{BrowserEvent, Dropped, FileBrowser};
-use super::transfers;
+use super::{Fs, FsKey, transfers};
 use crate::config::ConfigState;
 use crate::panels::{ContextItem, PanelTarget};
 
@@ -125,14 +125,20 @@ impl FilesPanel {
             }
         };
         let PanelTarget {
+            session,
             encoding,
             host,
             cwd,
-            ..
         } = slot.target.clone();
         let remote = host.is_some();
+        let fs = Fs {
+            vfs,
+            encoding,
+            session: remote.then_some(session),
+            key: host.map_or(FsKey::Local, FsKey::Host),
+        };
         let browser = cx.new(|cx| {
-            let browser = FileBrowser::new(vfs, encoding, cwd.clone(), cx)
+            let browser = FileBrowser::new(fs, cwd.clone(), cx)
                 .uploadable(true)
                 .expandable(remote);
             if remote {
@@ -158,10 +164,7 @@ impl FilesPanel {
         event: &BrowserEvent,
         cx: &mut Context<Self>,
     ) {
-        let (vfs, encoding) = {
-            let b = browser.read(cx);
-            (b.vfs().clone(), b.encoding())
-        };
+        let fs = browser.read(cx).fs().clone();
         match event {
             BrowserEvent::Expand => {
                 if let Some(id) = self.current {
@@ -171,7 +174,7 @@ impl FilesPanel {
             }
             BrowserEvent::Send(entries) => {
                 let dir = ConfigState::settings(cx).files.download_dir();
-                transfers::download(entries, (&vfs, encoding), &dir, cx);
+                transfers::download(entries, &fs, &dir, cx);
             }
             BrowserEvent::SendTo(entries) => {
                 let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -185,19 +188,16 @@ impl FilesPanel {
                     if let Ok(Ok(Some(paths))) = picked.await
                         && let Some(dir) = paths.into_iter().next()
                     {
-                        cx.update(|cx| transfers::download(&entries, (&vfs, encoding), &dir, cx));
+                        cx.update(|cx| transfers::download(&entries, &fs, &dir, cx));
                     }
                 })
                 .detach();
             }
             BrowserEvent::Drop { target, source } => match source {
-                Dropped::Paths(paths) => transfers::upload(paths, (&vfs, encoding, target), cx),
-                Dropped::Files(files) => transfers::send(
-                    &files.entries,
-                    (&files.vfs, files.encoding),
-                    (&vfs, encoding, target),
-                    cx,
-                ),
+                Dropped::Paths(paths) => transfers::upload(paths, &fs, target, cx),
+                Dropped::Files(files) => {
+                    transfers::send(&files.entries, &files.fs, &fs, target, cx)
+                }
             },
         }
     }

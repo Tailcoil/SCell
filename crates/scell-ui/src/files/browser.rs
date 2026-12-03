@@ -1,7 +1,8 @@
 //! 文件浏览器：一个目录的虚拟化列表，加上路径栏与基本文件操作。本地与远程共用，
 //! 文件系统由 [`Vfs`] 提供，所有调用经 [`SessionService::run`] 放到 IO 运行时执行。
 //!
-//! 传输不在这里发起：双击文件、“发送”菜单与拖放都以 [`BrowserEvent`] 交给上层，由上层决定目标。
+//! 传输不在这里发起：“发送”菜单与拖放都以 [`BrowserEvent`] 交给上层，由上层决定目标。
+//! 双击文件在内建查看器中打开，经 [`crate::viewer`] 交给所在窗口的工作区。
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -23,13 +24,14 @@ use gpui_kit::{
     canvas, div, prelude::FluentBuilder, px, uniform_list,
 };
 use rust_i18n::t;
-use scell_session::{Encoding, SessionService};
-use scell_vfs::{Entry, FileType, Vfs, VfsPath};
+use scell_session::SessionService;
+use scell_vfs::{Entry, FileType, VfsPath};
 
-use super::{format_size, format_time};
+use super::{DirChanged, Fs, format_size, format_time};
 use crate::app::AppState;
 use crate::ui::form;
 use crate::ui::metrics::{FILE_ROW_HEIGHT, FILE_SIZE_WIDTH, FILE_TIME_MIN_WIDTH, FILE_TIME_WIDTH};
+use crate::viewer::{FileRef, OpenWith};
 
 gpui_kit::actions!(
     file_browser,
@@ -86,8 +88,7 @@ pub(crate) enum Dropped {
 #[derive(Clone)]
 pub(crate) struct DraggedFiles {
     pub(crate) source: EntityId,
-    pub(crate) vfs: Arc<dyn Vfs>,
-    pub(crate) encoding: Encoding,
+    pub(crate) fs: Fs,
     pub(crate) entries: Vec<Entry>,
     label: SharedString,
 }
@@ -146,8 +147,7 @@ struct Edit {
 }
 
 pub(crate) struct FileBrowser {
-    vfs: Arc<dyn Vfs>,
-    encoding: Encoding,
+    fs: Fs,
     cwd: Option<VfsPath>,
     rows: Vec<Row>,
     /// 当前排序与过滤后显示的行，元素为 `rows` 的下标。
@@ -172,21 +172,22 @@ pub(crate) struct FileBrowser {
     focus: FocusHandle,
     edit: Option<Edit>,
     _task: Option<Task<()>>,
+    _changes: Subscription,
 }
 
 impl EventEmitter<BrowserEvent> for FileBrowser {}
 
 impl FileBrowser {
     /// 打开 `start`；为空时打开文件系统的初始目录。
-    pub(crate) fn new(
-        vfs: Arc<dyn Vfs>,
-        encoding: Encoding,
-        start: Option<VfsPath>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub(crate) fn new(fs: Fs, start: Option<VfsPath>, cx: &mut Context<Self>) -> Self {
+        let changes = cx.subscribe(&super::fs_bus(cx), |this, _, e: &DirChanged, cx| {
+            // 行内编辑时不刷新，免得输入框所在的行被替换
+            if e.key == this.fs.key && this.cwd.as_ref() == Some(&e.dir) && this.edit.is_none() {
+                this.refresh(cx);
+            }
+        });
         let mut this = Self {
-            vfs,
-            encoding,
+            fs,
             cwd: None,
             rows: Vec::new(),
             visible: Vec::new(),
@@ -204,6 +205,7 @@ impl FileBrowser {
             focus: cx.focus_handle(),
             edit: None,
             _task: None,
+            _changes: changes,
         };
         match start {
             Some(path) => this.navigate(path, cx),
@@ -232,20 +234,16 @@ impl FileBrowser {
         self
     }
 
-    pub(crate) fn vfs(&self) -> &Arc<dyn Vfs> {
-        &self.vfs
+    pub(crate) fn fs(&self) -> &Fs {
+        &self.fs
     }
 
     pub(crate) fn cwd(&self) -> Option<&VfsPath> {
         self.cwd.as_ref()
     }
 
-    pub(crate) fn encoding(&self) -> Encoding {
-        self.encoding
-    }
-
     pub(crate) fn display_path(&self, path: &VfsPath) -> String {
-        self.encoding.decode(path.as_bytes()).into_owned()
+        self.fs.display_path(path)
     }
 
     fn sessions(cx: &App) -> SessionService {
@@ -253,7 +251,7 @@ impl FileBrowser {
     }
 
     fn go_home(&mut self, cx: &mut Context<Self>) {
-        let vfs = self.vfs.clone();
+        let vfs = self.fs.vfs.clone();
         let io = Self::sessions(cx).run(async move { vfs.home().await });
         self.load = Load::Loading;
         self._task = Some(cx.spawn(async move |this, cx| {
@@ -268,7 +266,7 @@ impl FileBrowser {
 
     /// 进入目录。读取完成前保留原来的列表。
     pub(crate) fn navigate(&mut self, path: VfsPath, cx: &mut Context<Self>) {
-        let vfs = self.vfs.clone();
+        let vfs = self.fs.vfs.clone();
         let dir = path.clone();
         let io = Self::sessions(cx).run(async move { vfs.list(&dir).await });
         self.load = Load::Loading;
@@ -281,6 +279,14 @@ impl FileBrowser {
                 None => this.fail(t!("files.closed").to_string(), cx),
             });
         }));
+    }
+
+    /// 当前目录被自己改过：通知所有正在显示它的浏览器（含自己）刷新。
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        match self.cwd.clone() {
+            Some(cwd) => super::dir_changed(self.fs.key.clone(), cwd, cx),
+            None => self.refresh(cx),
+        }
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -300,7 +306,7 @@ impl FileBrowser {
         self.rows = entries
             .into_iter()
             .map(|entry| {
-                let name: SharedString = self.encoding.decode(&entry.name).into_owned().into();
+                let name: SharedString = self.fs.encoding.decode(&entry.name).into_owned().into();
                 Row {
                     key: name.to_lowercase(),
                     hidden: entry.name.starts_with(b"."),
@@ -409,7 +415,7 @@ impl FileBrowser {
             return;
         };
         if e.click_count() >= 2 {
-            self.open(visible, cx);
+            self.open(visible, window, cx);
             return;
         }
         let modifiers = e.modifiers();
@@ -461,8 +467,8 @@ impl FileBrowser {
         cx.notify();
     }
 
-    /// 目录进入；指向目录的符号链接先解析再进入；文件交给上层发送。
-    fn open(&mut self, visible: usize, cx: &mut Context<Self>) {
+    /// 目录进入；指向目录的符号链接先解析再进入；文件在内建查看器中打开。
+    fn open(&mut self, visible: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.row(visible) else {
             return;
         };
@@ -470,24 +476,40 @@ impl FileBrowser {
         match entry.metadata.file_type() {
             FileType::Dir => self.navigate(entry.path, cx),
             FileType::Symlink => {
-                let vfs = self.vfs.clone();
+                let vfs = self.fs.vfs.clone();
                 let path = entry.path.clone();
                 let io = Self::sessions(cx).run(async move { vfs.stat(&path).await });
-                cx.spawn(async move |this, cx| {
-                    let dir = matches!(io.await, Some(Ok(m)) if m.is_dir());
-                    let _ = this.update(cx, |this, cx| {
-                        if dir {
+                cx.spawn_in(window, async move |this, cx| {
+                    let target = match io.await {
+                        Some(Ok(m)) => m,
+                        _ => return,
+                    };
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if target.is_dir() {
                             this.navigate(entry.path, cx);
-                        } else if this.send.is_some() {
-                            cx.emit(BrowserEvent::Send(vec![entry]));
+                        } else {
+                            let entry = Entry {
+                                metadata: target,
+                                ..entry
+                            };
+                            this.open_file(&entry, OpenWith::Viewer, window, cx);
                         }
                     });
                 })
                 .detach();
             }
-            _ if self.send.is_some() => cx.emit(BrowserEvent::Send(vec![entry])),
-            _ => {}
+            _ => self.open_file(&entry, OpenWith::Viewer, window, cx),
         }
+    }
+
+    fn open_file(&self, entry: &Entry, with: OpenWith, window: &mut Window, cx: &mut App) {
+        let file = FileRef {
+            fs: self.fs.clone(),
+            path: entry.path.clone(),
+            name: self.fs.encoding.decode(&entry.name).into_owned().into(),
+            size: entry.metadata.size,
+        };
+        crate::viewer::open(file, with, window, cx);
     }
 
     fn go_up(&mut self, cx: &mut Context<Self>) {
@@ -500,7 +522,7 @@ impl FileBrowser {
         let current = target
             .as_ref()
             .and_then(|p| p.file_name())
-            .map(|n| self.encoding.decode(n).into_owned())
+            .map(|n| self.fs.encoding.decode(n).into_owned())
             .unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(current.clone()));
         let events = cx.subscribe_in(
@@ -542,19 +564,20 @@ impl FileBrowser {
             return;
         };
         let Some(bytes) = self
+            .fs
             .encoding
             .encode(&name)
             .map(std::borrow::Cow::into_owned)
         else {
             let text = t!(
                 "transfers.unmappable",
-                encoding = self.encoding.name(),
+                encoding = self.fs.encoding.name(),
                 names = name
             );
             self.notify_error(text.to_string(), window, cx);
             return;
         };
-        let vfs = self.vfs.clone();
+        let vfs = self.fs.vfs.clone();
         let (from, to) = match edit.target {
             Some(from) => {
                 let to = from.parent().unwrap_or(cwd).join(&bytes);
@@ -582,7 +605,7 @@ impl FileBrowser {
                     Some(Err(e)) => this.notify_error(e.to_string(), window, cx),
                     None => {}
                 }
-                this.refresh(cx);
+                this.changed(cx);
             });
         })
         .detach();
@@ -608,7 +631,7 @@ impl FileBrowser {
         let message: SharedString = match entries.as_slice() {
             [one] => t!(
                 "files.delete_one",
-                name = self.encoding.decode(&one.name).into_owned()
+                name = self.fs.encoding.decode(&one.name).into_owned()
             ),
             many => t!("files.delete_many", count = many.len()),
         }
@@ -634,7 +657,7 @@ impl FileBrowser {
     }
 
     fn delete(&mut self, entries: &[Entry], window: &mut Window, cx: &mut Context<Self>) {
-        let vfs = self.vfs.clone();
+        let vfs = self.fs.vfs.clone();
         let paths: Vec<VfsPath> = entries.iter().map(|e| e.path.clone()).collect();
         let io = Self::sessions(cx).run(async move {
             for path in &paths {
@@ -648,7 +671,7 @@ impl FileBrowser {
                 if let Some(Err(e)) = result {
                     this.notify_error(e.to_string(), window, cx);
                 }
-                this.refresh(cx);
+                this.changed(cx);
             });
         })
         .detach();
@@ -706,7 +729,7 @@ impl FileBrowser {
 
     fn drag_label(&self, entries: &[Entry]) -> SharedString {
         match entries {
-            [one] => self.encoding.decode(&one.name).into_owned().into(),
+            [one] => self.fs.encoding.decode(&one.name).into_owned().into(),
             many => t!("files.items", count = many.len()).into_owned().into(),
         }
     }
@@ -806,7 +829,7 @@ impl FileBrowser {
         let mut cur = self.cwd.clone();
         while let Some(path) = cur {
             let label = match path.file_name() {
-                Some(name) => self.encoding.decode(name).into_owned(),
+                Some(name) => self.fs.encoding.decode(name).into_owned(),
                 None => self.display_path(&path),
             };
             cur = path.parent();
@@ -962,8 +985,7 @@ impl FileBrowser {
         let targets = self.targets(visible);
         let drag = DraggedFiles {
             source: cx.entity_id(),
-            vfs: self.vfs.clone(),
-            encoding: self.encoding,
+            fs: self.fs.clone(),
             label: self.drag_label(&targets),
             entries: targets,
         };
@@ -1114,6 +1136,20 @@ impl FileBrowser {
     }
 }
 
+/// 菜单项的点击回调：在浏览器上以第 `visible` 行与 `targets` 执行 `f`。
+fn action_with(
+    browser: &gpui_kit::WeakEntity<FileBrowser>,
+    visible: usize,
+    targets: &[Entry],
+    f: impl Fn(&mut FileBrowser, usize, Vec<Entry>, &mut Window, &mut Context<FileBrowser>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let browser = browser.clone();
+    let targets = targets.to_vec();
+    move |_, window, cx| {
+        let _ = browser.update(cx, |b, cx| f(b, visible, targets.clone(), window, cx));
+    }
+}
+
 fn row_menu(
     menu: PopupMenu,
     browser: gpui_kit::WeakEntity<FileBrowser>,
@@ -1129,19 +1165,56 @@ fn row_menu(
     };
     let targets = this.read(cx).targets(visible);
     let single_dir = matches!(targets.as_slice(), [one] if one.metadata.is_dir());
+    let single_file = matches!(targets.as_slice(), [one] if !one.metadata.is_dir());
     let single = targets.len() == 1;
     let action =
         |f: fn(&mut FileBrowser, usize, Vec<Entry>, &mut Window, &mut Context<FileBrowser>)| {
-            let browser = browser.clone();
-            let targets = targets.clone();
-            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = browser.update(cx, |b, cx| f(b, visible, targets.clone(), window, cx));
-            }
+            action_with(&browser, visible, &targets, f)
         };
+    let open_with = |with: OpenWith| {
+        move |b: &mut FileBrowser,
+              _: usize,
+              t: Vec<Entry>,
+              w: &mut Window,
+              cx: &mut Context<FileBrowser>| {
+            if let [entry] = t.as_slice() {
+                b.open_file(entry, with, w, cx);
+            }
+        }
+    };
     menu.when(single_dir, |menu| {
         menu.item(
-            PopupMenuItem::new(t!("files.open")).on_click(action(|b, v, _, _, cx| b.open(v, cx))),
+            PopupMenuItem::new(t!("files.open"))
+                .on_click(action(|b, v, _, w, cx| b.open(v, w, cx))),
         )
+    })
+    .when(single_file, |menu| {
+        menu.item(PopupMenuItem::new(t!("files.open")).on_click(action_with(
+            &browser,
+            visible,
+            &targets,
+            open_with(OpenWith::Viewer),
+        )))
+        .item(
+            PopupMenuItem::new(t!("files.open_system"))
+                .icon(Icon::new(gpui_kit::assets::IconName::AppWindow))
+                .on_click(action_with(
+                    &browser,
+                    visible,
+                    &targets,
+                    open_with(OpenWith::System),
+                )),
+        )
+        .when(crate::viewer::can_choose_app(), |menu| {
+            menu.item(
+                PopupMenuItem::new(t!("files.open_with")).on_click(action_with(
+                    &browser,
+                    visible,
+                    &targets,
+                    open_with(OpenWith::Choose),
+                )),
+            )
+        })
     })
     .when_some(send, |menu, (label, icon)| {
         menu.item(
@@ -1235,9 +1308,9 @@ impl Render for FileBrowser {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_cursor(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_cursor(1, cx)))
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
                 if let Some(c) = this.cursor {
-                    this.open(c, cx);
+                    this.open(c, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &GoUp, _, cx| this.go_up(cx)))

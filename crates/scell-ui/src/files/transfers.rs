@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -20,9 +19,9 @@ use gpui_kit::{
 use rust_i18n::t;
 use scell_session::Encoding;
 use scell_vfs::transfer::{Conflict, ConflictAction, ConflictPolicy, TransferState};
-use scell_vfs::{Entry, TransferEvent, TransferId, TransferInfo, TransferRequest, Vfs, VfsPath};
+use scell_vfs::{Entry, TransferEvent, TransferId, TransferInfo, TransferRequest, VfsPath};
 
-use super::format_size;
+use super::{Fs, FsKey, format_size};
 use crate::app::AppState;
 use crate::overlays::show_notification;
 use crate::ui::form;
@@ -36,6 +35,16 @@ struct Meta {
     local: Option<PathBuf>,
     /// 目标侧的文件名编码，冲突询问按它显示名称。
     dest_encoding: Encoding,
+    /// 目标所在的机器与目录，任务结束时通知正在显示它的浏览器刷新。
+    dest: Option<(FsKey, VfsPath)>,
+}
+
+impl Meta {
+    fn announce(&self, cx: &mut App) {
+        if let Some((key, dir)) = self.dest.clone() {
+            super::dir_changed(key, dir, cx);
+        }
+    }
 }
 
 struct Item {
@@ -80,11 +89,15 @@ impl TransferList {
     fn update(&mut self, info: TransferInfo, cx: &mut Context<Self>) {
         match self.items.iter_mut().find(|i| i.info.id == info.id) {
             Some(item) => {
-                let finished_now =
-                    !item.info.state.is_finished() && info.state == TransferState::Done;
+                let finished_now = !item.info.state.is_finished() && info.state.is_finished();
+                let done = info.state == TransferState::Done;
                 item.info = info;
-                if finished_now && let Some(path) = item.meta.local.clone() {
-                    notify_downloaded(item.meta.name.clone(), path, cx);
+                if finished_now {
+                    // 失败或取消也可能留下部分文件
+                    item.meta.announce(cx);
+                    if done && let Some(path) = item.meta.local.clone() {
+                        notify_downloaded(item.meta.name.clone(), path, cx);
+                    }
                 }
             }
             None => {
@@ -98,7 +111,12 @@ impl TransferList {
                         .into(),
                     local: None,
                     dest_encoding: Encoding::UTF_8,
+                    dest: None,
                 });
+                // 很快结束的任务第一个快照就已结束
+                if info.state.is_finished() {
+                    meta.announce(cx);
+                }
                 self.items.push(Item { info, meta });
             }
         }
@@ -155,31 +173,27 @@ impl TransferList {
     }
 }
 
-/// 把 `entries` 复制到 `to_dir` 下。名称按两侧的编码转换；两侧编码相同时原样保留字节。
-pub(crate) fn send(
-    entries: &[Entry],
-    from: (&Arc<dyn Vfs>, Encoding),
-    to: (&Arc<dyn Vfs>, Encoding, &VfsPath),
-    cx: &mut App,
-) {
-    enqueue(entries, from, to, false, cx);
+/// 把 `entries` 复制到 `to` 的 `to_dir` 下。名称按两侧的编码转换；两侧编码相同时原样保留字节。
+pub(crate) fn send(entries: &[Entry], from: &Fs, to: &Fs, to_dir: &VfsPath, cx: &mut App) {
+    enqueue(entries, from, to, to_dir, false, cx);
 }
 
 fn enqueue(
     entries: &[Entry],
-    from: (&Arc<dyn Vfs>, Encoding),
-    to: (&Arc<dyn Vfs>, Encoding, &VfsPath),
+    from: &Fs,
+    to: &Fs,
+    to_dir: &VfsPath,
     local_dest: bool,
     cx: &mut App,
 ) {
     let engine = cx.global::<AppState>().sessions.transfers().clone();
-    let (to_vfs, to_encoding, to_dir) = to;
+    let (to_vfs, to_encoding) = (&to.vfs, to.encoding);
     let dest_dir: SharedString = to_encoding.decode(to_dir.as_bytes()).into_owned().into();
     let list = list(cx);
     let mut unmappable = Vec::new();
     for entry in entries {
-        let display = from.1.decode(&entry.name).into_owned();
-        let Some(name) = rename_bytes(&entry.name, from.1, to_encoding) else {
+        let display = from.encoding.decode(&entry.name).into_owned();
+        let Some(name) = rename_bytes(&entry.name, from.encoding, to_encoding) else {
             unmappable.push(display);
             continue;
         };
@@ -194,9 +208,10 @@ fn enqueue(
             dest_dir: dest_dir.clone(),
             local: local_dest.then(|| scell_vfs::LocalFs::to_path(&dest_path)),
             dest_encoding: to_encoding,
+            dest: Some((to.key.clone(), to_dir.clone())),
         };
         let id = engine.enqueue(TransferRequest {
-            source: from.0.clone(),
+            source: from.vfs.clone(),
             source_path: entry.path.clone(),
             dest: to_vfs.clone(),
             dest_path,
@@ -216,9 +231,8 @@ fn enqueue(
     }
 }
 
-/// 上传本机路径到 `to_dir` 下。
-pub(crate) fn upload(paths: &[PathBuf], to: (&Arc<dyn Vfs>, Encoding, &VfsPath), cx: &mut App) {
-    let local = cx.global::<AppState>().sessions.local_vfs();
+/// 上传本机路径到 `to` 的 `to_dir` 下。
+pub(crate) fn upload(paths: &[PathBuf], to: &Fs, to_dir: &VfsPath, cx: &mut App) {
     let entries: Vec<Entry> = paths
         .iter()
         .filter_map(|p| {
@@ -230,19 +244,13 @@ pub(crate) fn upload(paths: &[PathBuf], to: (&Arc<dyn Vfs>, Encoding, &VfsPath),
             })
         })
         .collect();
-    send(&entries, (&local, Encoding::UTF_8), to, cx);
+    send(&entries, &Fs::local(cx), to, to_dir, cx);
 }
 
 /// 下载到本机目录 `dir`，完成时通知并可打开所在文件夹。
-pub(crate) fn download(
-    entries: &[Entry],
-    from: (&Arc<dyn Vfs>, Encoding),
-    dir: &Path,
-    cx: &mut App,
-) {
-    let local = cx.global::<AppState>().sessions.local_vfs();
+pub(crate) fn download(entries: &[Entry], from: &Fs, dir: &Path, cx: &mut App) {
     let dir = scell_vfs::LocalFs::from_path(dir);
-    enqueue(entries, from, (&local, Encoding::UTF_8, &dir), true, cx);
+    enqueue(entries, from, &Fs::local(cx), &dir, true, cx);
 }
 
 fn lossy_name(path: &VfsPath) -> SharedString {
