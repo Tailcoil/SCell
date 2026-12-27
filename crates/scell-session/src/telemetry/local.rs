@@ -118,8 +118,8 @@ pub(crate) async fn run(tx: flume::Sender<MetricsUpdate>, mut stop: oneshot::Rec
             },
             load,
             uptime: Duration::from_secs(System::uptime().unwrap_or_default()),
-            net_rx: (!first && secs > 0.).then(|| rx as f64 / secs),
-            net_tx: (!first && secs > 0.).then(|| tx_bytes as f64 / secs),
+            net_rx: (!first && secs > 0.).then_some(rx as f64 / secs),
+            net_tx: (!first && secs > 0.).then_some(tx_bytes as f64 / secs),
             disks: disk_list,
             processes,
         };

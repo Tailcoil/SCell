@@ -144,7 +144,7 @@ impl TransferList {
             .fold((0u64, 0u64), |(d, t), i| {
                 (d + i.info.bytes_done, t + i.info.bytes_total)
             });
-        (total > 0).then(|| done as f32 / total as f32 * 100.)
+        (total > 0).then_some(done as f32 / total as f32 * 100.)
     }
 
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
