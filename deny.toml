@@ -20,6 +20,10 @@ ignore = [
     { id = "RUSTSEC-2026-0545", reason = "未启用 aes-crypto，不读加密条目" },
     { id = "RUSTSEC-2026-0547", reason = "未启用 legacy-zip" },
     { id = "RUSTSEC-2026-0548", reason = "velopack 不使用 ZipStreamReader" },
+    # zbus 收到带未知头字段的消息后停止读取连接，修复只在 6.9，5.x 没有修复版。zbus 5 经锁定版本的
+    # gpui-pre-linux（accesskit_unix、ashpd、oo7）与 zbus-secret-service-keyring-store 1 引入，只连接
+    # 用户会话内的总线，同用户进程最多让无障碍、桌面门户与密钥存储调用失效。升级 gpui-kit 与 keyring store 后删除
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 无修复版，只经上游依赖连接会话内总线" },
 ]
 
 [licenses]
